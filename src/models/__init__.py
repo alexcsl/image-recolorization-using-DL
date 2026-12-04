@@ -7,6 +7,7 @@ Every model takes the L channel (B, 1, H, W) and returns ab (B, 2, H, W), both i
 | --------------- | --------------------------------------- | ------------- |
 | `baseline_ae`   | SimpleCNNAutoencoder                    | Baseline      |
 | `unet_resnet18` | U-Net with pretrained ResNet-18 encoder | Method 1      |
+| `pix2pix`       | Conditional GAN (U-Net G + PatchGAN D)  | Method 2      |
 | `palette`       | Conditional diffusion with DDIM         | Method 3      |
 """
 
@@ -16,6 +17,7 @@ import torch.nn as nn
 
 from src.models.baseline_ae import SimpleCNNAutoencoder
 from src.models.palette import PaletteColorizer
+from src.models.pix2pix import Pix2PixColorizer
 from src.models.unet_resnet18 import UNetResNet18
 
 
@@ -44,6 +46,12 @@ def build_model(model_cfg: Dict[str, Any]) -> nn.Module:
         return SimpleCNNAutoencoder(base_channels=int(model_cfg.get("base_channels", 64)))
     if name == "unet_resnet18":
         return UNetResNet18(pretrained=bool(model_cfg.get("pretrained", True)))
+    if name == "pix2pix":
+        return Pix2PixColorizer(
+            pretrained=bool(model_cfg.get("pretrained", True)),
+            disc_base_channels=int(model_cfg.get("disc_base_channels", 64)),
+            disc_layers=int(model_cfg.get("disc_layers", 3)),
+        )
     if name == "palette":
         return build_palette(model_cfg)
     raise ValueError(f"Unknown model name: {name}")

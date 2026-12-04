@@ -18,6 +18,9 @@ Usage
     python -m src.train --config configs/baseline.yaml
     python -m src.train --config configs/m3_palette.yaml --resume
     python -m src.train --config configs/m3_palette.yaml --eval-only --sampling-steps 250
+
+To run every experiment of the proposal (main runs and Scenarios 1-6), use `python -m src.experiments`,
+which calls this script once per run. On Google Colab, use notebooks/03_train_on_colab.ipynb.
 """
 
 import argparse
@@ -38,6 +41,7 @@ import yaml
 from torch.utils.data import DataLoader, Subset
 
 from src.dataset import ColorizationDataset
+from src.experiments import scenario_run_name
 from src.metrics import ColorizationEvaluator
 from src.models import build_model
 from src.utils import count_parameters, lab_normalized_to_rgb, seed_everything
@@ -78,6 +82,8 @@ def load_config(args: argparse.Namespace) -> Dict[str, Any]:
         cfg["training"]["epochs"] = args.epochs
     if args.sampling_steps is not None:
         cfg["model"]["sampling_steps"] = args.sampling_steps
+        if args.eval_only:
+            cfg["scenario"] = "sampling_steps"
     return cfg
 
 
@@ -85,12 +91,12 @@ def results_name(cfg: Dict[str, Any], args: argparse.Namespace) -> str:
     """
     Name used for the results files.
 
-    An evaluation-only run with a different number of sampling steps gets a `_ddim<N>` suffix,
-    so it adds a new row instead of overwriting the row of the trained run.
+    An evaluation-only run with a different number of sampling steps (Scenario 6) gets a
+    `__sampling_steps_<N>` suffix, so it adds a new row instead of overwriting the trained run's row.
     """
     name = cfg["experiment_name"]
     if args.eval_only and args.sampling_steps is not None:
-        name = f"{name}_ddim{args.sampling_steps}"
+        name = scenario_run_name(name, "sampling_steps", args.sampling_steps)
     return name
 
 
@@ -159,18 +165,23 @@ def build_optimizer(model: nn.Module, train_cfg: Dict[str, Any]) -> torch.optim.
     name = train_cfg["optimizer"].lower()
     lr = float(train_cfg["lr"])
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
+    # beta1 = 0.9 is the Adam default; GANs commonly use 0.5 (set `adam_beta1` in the config).
+    betas = (float(train_cfg.get("adam_beta1", 0.9)), 0.999)
     params = [p for p in model.parameters() if p.requires_grad]
     if name == "adam":
-        return torch.optim.Adam(params, lr=lr, betas=(0.9, 0.999), weight_decay=weight_decay)
+        return torch.optim.Adam(params, lr=lr, betas=betas, weight_decay=weight_decay)
     if name == "adamw":
-        return torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+        return torch.optim.AdamW(params, lr=lr, betas=betas, weight_decay=weight_decay)
     if name == "sgd":
         return torch.optim.SGD(params, lr=lr, momentum=0.9, weight_decay=weight_decay)
     raise ValueError(f"Unsupported optimizer: {name}")
 
 
 def build_criterion(loss_name: str) -> nn.Module:
-    """Regression loss on the predicted ab channels. Diffusion models compute their own loss."""
+    """
+    Loss on the predicted ab channels. It is the training loss of the regression models and the
+    validation loss of the GAN; diffusion models compute their own loss.
+    """
     name = loss_name.lower()
     if name in ("mse", "l2"):
         return nn.MSELoss()
@@ -181,6 +192,15 @@ def build_criterion(loss_name: str) -> nn.Module:
 
 def is_diffusion(model: nn.Module) -> bool:
     return bool(getattr(model, "is_diffusion", False))
+
+
+def is_gan(model: nn.Module) -> bool:
+    return bool(getattr(model, "is_gan", False))
+
+
+def inference_module(model: nn.Module) -> nn.Module:
+    """The part of the model used to colorize images (a GAN's discriminator is only needed for training)."""
+    return model.generator if is_gan(model) else model
 
 
 def create_ema_model(model: nn.Module) -> nn.Module:
@@ -211,18 +231,20 @@ class Experiment:
     """Everything one run needs, built once in `build_experiment`."""
 
     cfg: Dict[str, Any]
-    name: str                          # results name (may carry a _ddim<N> suffix)
+    name: str                          # results name (may carry a __sampling_steps_<N> suffix)
     checkpoint_name: str               # checkpoints always use the config's experiment_name
     device: torch.device
     loaders: DataLoaders
     model: nn.Module
     ema_model: Optional[nn.Module]
     criterion: nn.Module
-    optimizer: torch.optim.Optimizer
+    optimizer: torch.optim.Optimizer   # for a GAN: the generator's optimizer
     scaler: torch.amp.GradScaler
     evaluator: ColorizationEvaluator
     use_amp: bool
     seed: int
+    disc_optimizer: Optional[torch.optim.Optimizer] = None  # GAN only
+    disc_scaler: Optional[torch.amp.GradScaler] = None      # GAN only
 
     @property
     def eval_model(self) -> nn.Module:
@@ -251,15 +273,29 @@ def build_experiment(cfg: Dict[str, Any], name: str, device: torch.device) -> Ex
     print(f"[MODEL] Total params: {total:,} | Trainable: {trainable:,}")
     if is_diffusion(model):
         print(f"[MODEL] Diffusion: DDIM sampling with {model.sampling_steps} steps")
+    if is_gan(model):
+        print(
+            f"[MODEL] GAN: generator {count_parameters(model.generator)[0]:,} params, "
+            f"discriminator {count_parameters(model.discriminator)[0]:,} params"
+        )
 
     train_cfg = cfg["training"]
     criterion = build_criterion(train_cfg["loss"])
-    optimizer = build_optimizer(model, train_cfg)
     use_amp = bool(train_cfg.get("use_amp", True)) and device.type == "cuda"
+    if is_gan(model):
+        # Generator and discriminator are trained by separate optimizers with the same settings.
+        optimizer = build_optimizer(model.generator, train_cfg)
+        disc_optimizer = build_optimizer(model.discriminator, train_cfg)
+        disc_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+    else:
+        optimizer = build_optimizer(model, train_cfg)
+        disc_optimizer, disc_scaler = None, None
     evaluator = ColorizationEvaluator(device)
     ema_model = create_ema_model(model) if float(train_cfg.get("ema_decay", 0.0)) > 0 else None
 
     return Experiment(
+        disc_optimizer=disc_optimizer,
+        disc_scaler=disc_scaler,
         cfg=cfg,
         name=name,
         checkpoint_name=cfg["experiment_name"],
@@ -286,34 +322,86 @@ def set_encoder_frozen(exp: Experiment, frozen: bool) -> None:
 # One pass over the data
 # ---------------------------------------------------------------------------
 
-def train_one_epoch(exp: Experiment, global_step: int) -> Tuple[float, int]:
-    """Run one epoch of training. Returns (mean training loss, updated global step)."""
+def optimizer_step(loss: torch.Tensor, optimizer: torch.optim.Optimizer, scaler: torch.amp.GradScaler) -> None:
+    """Backpropagate and update with mixed-precision loss scaling."""
+    optimizer.zero_grad(set_to_none=True)
+    scaler.scale(loss).backward()
+    scaler.step(optimizer)
+    scaler.update()
+
+
+def regression_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, float]:
+    """Baseline and U-Net: predict ab and minimize the L1/MSE loss to the true ab."""
+    with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
+        loss = exp.criterion(exp.model(L), ab)
+    optimizer_step(loss, exp.optimizer, exp.scaler)
+    return {"loss": float(loss.item())}
+
+
+def diffusion_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, float]:
+    """Palette: predict the noise added at a random timestep (see PaletteColorizer.diffusion_loss)."""
+    with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
+        loss = exp.model.diffusion_loss(L, ab)
+    optimizer_step(loss, exp.optimizer, exp.scaler)
+    return {"loss": float(loss.item())}
+
+
+def gan_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, float]:
+    """
+    Pix2Pix: first update the discriminator, then the generator.
+
+    The reported "loss" is the generator's L1 part, so it can be compared with the validation L1 loss.
+    """
+    model = exp.model
+    l1_weight = float(exp.cfg["training"].get("l1_weight", 100.0))
+
+    # 1. Discriminator: real pairs -> 1, generated pairs -> 0. The fake is detached so G is not updated.
+    with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
+        ab_fake = model.generator(L)
+        d_loss = model.discriminator_loss(L, ab, ab_fake.detach())
+    optimizer_step(d_loss, exp.disc_optimizer, exp.disc_scaler)
+
+    # 2. Generator: fool the (frozen) discriminator and stay close to the true colors.
+    model.discriminator.requires_grad_(False)
+    with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
+        g_loss, parts = model.generator_loss(L, ab, ab_fake, l1_weight)
+    optimizer_step(g_loss, exp.optimizer, exp.scaler)
+    model.discriminator.requires_grad_(True)
+
+    return {"loss": float(parts["l1"].item()), "g_adv_loss": float(parts["adv"].item()), "d_loss": float(d_loss.item())}
+
+
+def train_one_epoch(exp: Experiment, global_step: int) -> Tuple[Dict[str, float], int]:
+    """
+    Run one epoch of training.
+
+    Returns ({"loss": mean training loss, plus GAN-only extras}, updated global step).
+    """
+    if is_gan(exp.model):
+        step = gan_step
+    elif is_diffusion(exp.model):
+        step = diffusion_step
+    else:
+        step = regression_step
     ema_decay = float(exp.cfg["training"].get("ema_decay", 0.0))
     exp.model.train()
-    loss_sum, n_images = 0.0, 0
+    sums: Dict[str, float] = {}
+    n_images = 0
 
     for L, ab, _ in exp.loaders.train:
         L = L.to(exp.device, non_blocking=True)
         ab = ab.to(exp.device, non_blocking=True)
 
-        exp.optimizer.zero_grad(set_to_none=True)
-        with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
-            if is_diffusion(exp.model):
-                loss = exp.model.diffusion_loss(L, ab)
-            else:
-                loss = exp.criterion(exp.model(L), ab)
-
-        exp.scaler.scale(loss).backward()
-        exp.scaler.step(exp.optimizer)
-        exp.scaler.update()
+        losses = step(exp, L, ab)
         if exp.ema_model is not None:
             update_ema(exp.ema_model, exp.model, ema_decay, global_step)
         global_step += 1
 
-        loss_sum += float(loss.item()) * L.size(0)
+        for key, value in losses.items():
+            sums[key] = sums.get(key, 0.0) + value * L.size(0)
         n_images += L.size(0)
 
-    return loss_sum / max(n_images, 1), global_step
+    return {key: total / max(n_images, 1) for key, total in sums.items()}, global_step
 
 
 @torch.no_grad()
@@ -427,6 +515,8 @@ def save_last_checkpoint(exp: Experiment, state: TrainingState) -> None:
         "ema_state_dict": exp.ema_model.state_dict() if exp.ema_model is not None else None,
         "optimizer_state_dict": exp.optimizer.state_dict(),
         "scaler_state_dict": exp.scaler.state_dict(),
+        "disc_optimizer_state_dict": exp.disc_optimizer.state_dict() if exp.disc_optimizer is not None else None,
+        "disc_scaler_state_dict": exp.disc_scaler.state_dict() if exp.disc_scaler is not None else None,
         "global_step": state.global_step,
         "best_val_loss": state.best_val_loss,
         "best_epoch": state.best_epoch,
@@ -454,6 +544,9 @@ def load_last_checkpoint(exp: Experiment) -> TrainingState:
         set_encoder_frozen(exp, frozen=next_epoch <= exp.freeze_epochs)
     exp.optimizer.load_state_dict(saved["optimizer_state_dict"])
     exp.scaler.load_state_dict(saved["scaler_state_dict"])
+    if exp.disc_optimizer is not None:
+        exp.disc_optimizer.load_state_dict(saved["disc_optimizer_state_dict"])
+        exp.disc_scaler.load_state_dict(saved["disc_scaler_state_dict"])
 
     torch.set_rng_state(saved["torch_rng_state"])
     if exp.device.type == "cuda" and saved.get("cuda_rng_state") is not None:
@@ -480,13 +573,15 @@ def should_compute_metrics(epoch: int, total_epochs: int) -> bool:
     return epoch == 1 or epoch % 5 == 0 or epoch == total_epochs
 
 
-def history_record(epoch: int, train_loss: float, val: Dict[str, float], train: Dict[str, float], seconds: float) -> Dict[str, Any]:
+def history_record(
+    epoch: int, train_losses: Dict[str, float], val: Dict[str, float], train: Dict[str, float], seconds: float
+) -> Dict[str, Any]:
     def metric(results: Dict[str, float], key: str) -> float:
         return round(results[key], 4) if key in results else np.nan
 
-    return {
+    record = {
         "epoch": epoch,
-        "train_loss": round(train_loss, 6),
+        "train_loss": round(train_losses["loss"], 6),
         "val_loss": round(val["loss"], 6),
         "val_psnr": metric(val, "psnr"),
         "val_ssim": metric(val, "ssim"),
@@ -496,6 +591,11 @@ def history_record(epoch: int, train_loss: float, val: Dict[str, float], train: 
         "train_lpips": metric(train, "lpips"),
         "epoch_time_sec": round(seconds, 2),
     }
+    # GAN-only columns: the generator's adversarial loss and the discriminator loss.
+    for key, value in train_losses.items():
+        if key != "loss":
+            record[f"train_{key}"] = round(value, 6)
+    return record
 
 
 def train(exp: Experiment, state: TrainingState) -> None:
@@ -504,6 +604,8 @@ def train(exp: Experiment, state: TrainingState) -> None:
     metric_limit = exp.cfg["data"].get("val_metric_samples")
     metric_limit = int(metric_limit) if metric_limit else None
     can_freeze = exp.freeze_epochs > 0 and hasattr(exp.model, "set_encoder_trainable")
+    # "best": keep the epoch with the lowest validation loss. "last": always keep the latest epoch.
+    keep_last = exp.cfg["training"].get("select_checkpoint", "best") == "last"
 
     time_before_session = state.train_time_sec
     session_start = time.perf_counter()
@@ -515,19 +617,19 @@ def train(exp: Experiment, state: TrainingState) -> None:
         elif can_freeze and epoch == exp.freeze_epochs + 1:
             set_encoder_frozen(exp, frozen=False)
 
-        train_loss, state.global_step = train_one_epoch(exp, state.global_step)
+        train_losses, state.global_step = train_one_epoch(exp, state.global_step)
 
         with_metrics = should_compute_metrics(epoch, total_epochs)
         val = evaluate(exp, exp.loaders.val, with_metrics, metric_limit)
         train_metrics = evaluate(exp, exp.loaders.train_sample, True, metric_limit) if with_metrics else {}
         epoch_seconds = time.perf_counter() - epoch_start
 
-        if val["loss"] < state.best_val_loss:
+        if keep_last or val["loss"] < state.best_val_loss:
             state.best_val_loss = val["loss"]
             state.best_epoch = epoch
             save_best_checkpoint(exp, epoch, val["loss"])
 
-        state.history.append(history_record(epoch, train_loss, val, train_metrics, epoch_seconds))
+        state.history.append(history_record(epoch, train_losses, val, train_metrics, epoch_seconds))
         pd.DataFrame(state.history).to_csv(HISTORY_DIR / f"{exp.name}_history.csv", index=False)
 
         metric_text = (
@@ -535,9 +637,14 @@ def train(exp: Experiment, state: TrainingState) -> None:
             if with_metrics
             else ""
         )
+        gan_text = (
+            f" | g_adv={train_losses['g_adv_loss']:.4f}, d={train_losses['d_loss']:.4f}"
+            if "d_loss" in train_losses
+            else ""
+        )
         print(
             f"Epoch {epoch:02d}/{total_epochs:02d} ({epoch_seconds:5.1f}s) | "
-            f"train_loss={train_loss:.5f} | val_loss={val['loss']:.5f}{metric_text}"
+            f"train_loss={train_losses['loss']:.5f} | val_loss={val['loss']:.5f}{gan_text}{metric_text}"
         )
 
         state.epoch = epoch
@@ -552,7 +659,7 @@ def train(exp: Experiment, state: TrainingState) -> None:
 # ---------------------------------------------------------------------------
 
 def test(exp: Experiment) -> Tuple[Dict[str, float], float, int, float]:
-    """Load the best checkpoint and evaluate it on the full test set, including FID.
+    """Load the selected checkpoint (`<name>_best.pt`) and evaluate it on the full test set, including FID.
 
     FID compares the distribution of all colorized test images with the real ones, so it is computed
     only here (on all 1,200 test images) and not on the small validation subsets during training.
@@ -561,7 +668,11 @@ def test(exp: Experiment) -> Tuple[Dict[str, float], float, int, float]:
     Returns (test results, test time in seconds, best epoch, best validation loss).
     """
     best = torch.load(exp.best_checkpoint, map_location=exp.device, weights_only=False)
-    print(f"\n[EVAL] Loading best checkpoint (epoch {best['epoch']}, val_loss={best['val_loss']:.5f}) for test set...")
+    rule = exp.cfg["training"].get("select_checkpoint", "best")
+    print(
+        f"\n[EVAL] Loading {'last' if rule == 'last' else 'best'} checkpoint "
+        f"(epoch {best['epoch']}, val_loss={best['val_loss']:.5f}) for test set..."
+    )
     exp.eval_model.load_state_dict(best["model_state_dict"])
 
     test_evaluator = ColorizationEvaluator(exp.device, with_fid=True)
@@ -590,15 +701,18 @@ def build_summary_row(
     final_train_loss: float,
 ) -> Dict[str, Any]:
     train_cfg = exp.cfg["training"]
-    total_params, trainable_params = count_parameters(exp.model)
+    # Size of the network used to colorize images (for Pix2Pix: the generator only).
+    total_params, trainable_params = count_parameters(inference_module(exp.model))
     return {
         "experiment_name": exp.name,
         "model": exp.cfg["model"]["name"],
+        "scenario": exp.cfg.get("scenario", "main"),
         "loss_fn": train_cfg["loss"],
         "optimizer": train_cfg["optimizer"],
         "lr": float(train_cfg["lr"]),
         "batch_size": int(train_cfg["batch_size"]),
         "epochs": epochs,
+        "l1_weight": float(train_cfg.get("l1_weight", 100.0)) if is_gan(exp.model) else np.nan,
         "sampling_steps": int(exp.cfg["model"]["sampling_steps"]) if is_diffusion(exp.model) else np.nan,
         "best_epoch": best_epoch,
         "total_params": total_params,
