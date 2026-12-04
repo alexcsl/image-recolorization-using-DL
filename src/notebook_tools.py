@@ -4,7 +4,7 @@ Helpers for notebooks/03_train_on_colab.ipynb: train one model at a time and che
 The notebook has one section per model. Each section calls:
     train_main(model)              train the main run (default settings)
     inspect_run(run_name)          test metrics, training curves, and sample colorizations of one run
-    train_scenarios(model)         Scenarios 1-4 (+ 5 for Pix2Pix, + 6 for Palette) of that model
+    train_scenarios(model)         that model's scenarios: 1-4 (Baseline, U-Net), 5 (Pix2Pix), 6 (Palette)
     show_model_scenarios(model)    one table and one plot per scenario of that model
 
 Everything delegates to src/experiments.py (planning, skipping finished runs, resuming) and

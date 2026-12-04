@@ -14,12 +14,16 @@ Scenarios change exactly one setting of a main run:
 
 | # | key              | setting                 | values                  | models        |
 | - | ---------------- | ----------------------- | ----------------------- | ------------- |
-| 1 | `lr`             | training.lr             | 1e-3, 2e-4, 1e-4        | all           |
-| 2 | `batch_size`     | training.batch_size     | 8, 16, 32               | all           |
-| 3 | `optimizer`      | training.optimizer      | adam, adamw, sgd        | all           |
-| 4 | `epochs`         | training.epochs         | 20, 30, 50              | all           |
-| 5 | `l1_weight`      | training.l1_weight      | 10, 50, 100             | pix2pix       |
-| 6 | `sampling_steps` | model.sampling_steps    | 50, 100, 250            | palette       |
+| 1 | `lr`             | training.lr             | 1e-3, 2e-4, 1e-4        | baseline, unet |
+| 2 | `batch_size`     | training.batch_size     | 8, 16, 32               | baseline, unet |
+| 3 | `optimizer`      | training.optimizer      | adam, adamw, sgd        | baseline, unet |
+| 4 | `epochs`         | training.epochs         | 20, 30, 50              | baseline, unet |
+| 5 | `l1_weight`      | training.l1_weight      | 10, 50, 100             | pix2pix        |
+| 6 | `sampling_steps` | model.sampling_steps    | 50, 100, 250            | palette        |
+
+Scenarios 1-4 run on the Baseline and Method 1 only: on Pix2Pix and Palette they would cost several
+times more GPU time, so the general hyperparameter study uses the two faster models.
+That gives 24 runs: 4 main runs, 16 runs for Scenarios 1-4, 2 for Scenario 5, and 2 for Scenario 6.
 
 A value equal to the default is the main run itself, so it is not trained twice.
 Scenario 6 only changes inference, so it re-tests the trained Palette checkpoint (`--eval-only`).
@@ -86,34 +90,30 @@ class Scenario:
     section: str                     # "training" or "model"
     field: str                       # config key inside that section, also the summary column
     values: Tuple[Any, ...]
-    models: Optional[Tuple[str, ...]] = None  # None: every model
+    models: Tuple[str, ...]          # models this scenario is run on
     eval_only: bool = False
 
     def applies_to(self, model: str) -> bool:
-        return self.models is None or model in self.models
+        return model in self.models
 
+
+# Scenarios 1-4 use the two faster models; see the module docstring.
+GENERAL_SCENARIO_MODELS = ("baseline", "unet")
 
 SCENARIOS: Dict[str, Scenario] = {
-    "lr": Scenario(1, "Learning rate", "training", "lr", (1e-3, 2e-4, 1e-4)),
-    "batch_size": Scenario(2, "Batch size", "training", "batch_size", (8, 16, 32)),
-    "optimizer": Scenario(3, "Optimizer", "training", "optimizer", ("adam", "adamw", "sgd")),
-    "epochs": Scenario(4, "Number of epochs", "training", "epochs", (20, 30, 50)),
+    "lr": Scenario(1, "Learning rate", "training", "lr", (1e-3, 2e-4, 1e-4), GENERAL_SCENARIO_MODELS),
+    "batch_size": Scenario(2, "Batch size", "training", "batch_size", (8, 16, 32), GENERAL_SCENARIO_MODELS),
+    "optimizer": Scenario(3, "Optimizer", "training", "optimizer", ("adam", "adamw", "sgd"), GENERAL_SCENARIO_MODELS),
+    "epochs": Scenario(4, "Number of epochs", "training", "epochs", (20, 30, 50), GENERAL_SCENARIO_MODELS),
     "l1_weight": Scenario(5, "L1 weight (Pix2Pix)", "training", "l1_weight", (10, 50, 100), models=("pix2pix",)),
     "sampling_steps": Scenario(
         6, "DDIM sampling steps (Palette)", "model", "sampling_steps", (50, 100, 250), models=("palette",), eval_only=True
     ),
 }
 
-# Everything in the proposal: {scenario: [models]}. See `run_order` for the order runs execute in.
-FULL_PLAN: Dict[str, List[str]] = {
-    "main": ["baseline", "unet", "pix2pix", "palette"],
-    "l1_weight": ["pix2pix"],
-    "sampling_steps": ["palette"],
-    "lr": ["baseline", "unet", "pix2pix", "palette"],
-    "batch_size": ["baseline", "unet", "pix2pix", "palette"],
-    "optimizer": ["baseline", "unet", "pix2pix", "palette"],
-    "epochs": ["baseline", "unet", "pix2pix", "palette"],
-}
+# Every planned run as {scenario: [models]}; main runs come first because scenario runs build on them.
+FULL_PLAN: Dict[str, List[str]] = {"main": list(MODELS)}
+FULL_PLAN.update({key: list(scenario.models) for key, scenario in SCENARIOS.items()})
 
 
 # ---------------------------------------------------------------------------
@@ -232,18 +232,8 @@ def plan_runs(plan: Dict[str, List[str]], overrides: Dict[str, Any]) -> List[Run
 
 
 def run_order(run: Run) -> int:
-    """
-    Execution stage of a run (stable sort keeps the plan order inside a stage):
-    0. main runs, because scenario runs reuse or continue them,
-    1. model-specific Scenarios 5 and 6 (few runs),
-    2. Scenarios 1-4 for the faster models,
-    3. Scenarios 1-4 for Palette, the slowest model, so everything else is finished first.
-    """
-    if run.scenario == "main":
-        return 0
-    if SCENARIOS[run.scenario].models is not None:
-        return 1
-    return 3 if run.model == "palette" else 2
+    """Main runs first, because scenario runs reuse or continue them; the rest keeps the plan order."""
+    return 0 if run.scenario == "main" else 1
 
 
 def read_summary(name: str) -> Dict[str, Any]:

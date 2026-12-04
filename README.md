@@ -44,14 +44,16 @@ Every main run uses the proposal's defaults: **Adam, learning rate 2e-4, batch s
 
 | # | Setting | Values (default in bold) | Models | Run name example |
 | --- | --- | --- | --- | --- |
-| 1 | Learning rate | 1e-3, **2e-4**, 1e-4 | all | `e2_unet_resnet18__lr_0.001` |
-| 2 | Batch size | 8, **16**, 32 | all | `m2_pix2pix__batch_size_32` |
-| 3 | Optimizer | **Adam**, AdamW, SGD (momentum 0.9) | all | `baseline_cnn_ae__optimizer_sgd` |
-| 4 | Epochs | 20, **30**, 50 | all | `m3_palette__epochs_50` |
+| 1 | Learning rate | 1e-3, **2e-4**, 1e-4 | Baseline, U-Net | `e2_unet_resnet18__lr_0.001` |
+| 2 | Batch size | 8, **16**, 32 | Baseline, U-Net | `baseline_cnn_ae__batch_size_32` |
+| 3 | Optimizer | **Adam**, AdamW, SGD (momentum 0.9) | Baseline, U-Net | `baseline_cnn_ae__optimizer_sgd` |
+| 4 | Epochs | 20, **30**, 50 | Baseline, U-Net | `e2_unet_resnet18__epochs_50` |
 | 5 | L1 weight | 10, 50, **100** | Pix2Pix | `m2_pix2pix__l1_weight_10` |
 | 6 | DDIM sampling steps | **50**, 100, 250 | Palette | `m3_palette__sampling_steps_250` |
 
-That is 4 main runs + 36 scenario runs = **40 runs**. The default value of each scenario is the main run itself and is not trained twice. Scenario 6 only changes inference, so it re-tests the trained Palette checkpoint. The 50-epoch run of Scenario 4 continues from the finished 30-epoch main run: there is no learning-rate schedule, so epochs 31–50 are the same as in a 50-epoch run from scratch.
+Scenarios 1–4 run on the Baseline and Method 1 only: on Pix2Pix and Palette they would cost several times more GPU time, so the general hyperparameter study uses the two faster models, and the two heavier models get their method-specific scenarios (5 and 6).
+
+That is 4 main runs + 16 runs for Scenarios 1–4 + 2 for Scenario 5 + 2 for Scenario 6 = **24 runs**. The default value of each scenario is the main run itself and is not trained twice. Scenario 6 only changes inference, so it re-tests the trained Palette checkpoint. The 50-epoch run of Scenario 4 continues from the finished 30-epoch main run: there is no learning-rate schedule, so epochs 31–50 are the same as in a 50-epoch run from scratch.
 
 `src/experiments.py` defines these runs. For every run it writes a config to `configs/generated/` and calls `src/train.py`; finished runs are skipped and interrupted runs continue from their last epoch, so the same command can be repeated until everything is done.
 
@@ -105,7 +107,7 @@ The helpers live in `src/notebook_tools.py`; they call the same runner (`src/exp
 │   │   ├── unet_resnet18.py        # U-Net with ImageNet-pretrained ResNet-18 encoder
 │   │   ├── pix2pix.py              # Pix2Pix: U-Net generator + PatchGAN discriminator
 │   │   └── palette.py              # Palette: attention U-Net denoiser + DDIM sampler
-│   ├── experiments.py              # The 40 runs of the proposal: planning, running, reporting
+│   ├── experiments.py              # The 24 planned runs: planning, running, reporting
 │   ├── notebook_tools.py           # Per-model train / inspect / scenario helpers for the Colab notebook
 │   ├── train.py                    # Train + test one run (regression, GAN, or diffusion)
 │   ├── evaluate.py                 # Curve plots + qualitative comparison grid
@@ -127,7 +129,7 @@ python scripts/prepare_dataset.py --from-splits          # download the 12,000 i
 ```
 
 ```bash
-python -m src.experiments --dry-run                      # list all 40 runs and their status
+python -m src.experiments --dry-run                      # list all 24 runs and their status
 python -m src.experiments                                # run every unfinished run
 python -m src.experiments --models pix2pix --scenarios main l1_weight
 python -m src.experiments --set data.num_workers=2       # override a setting in every run
