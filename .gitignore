@@ -35,3 +35,6 @@ Thumbs.db
 .idea/
 *.log
 report/
+
+# Configs written by src/experiments.py
+configs/generated/

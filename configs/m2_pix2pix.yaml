@@ -1,0 +1,28 @@
+experiment_name: m2_pix2pix
+description: "Selected Method 2: Pix2Pix conditional GAN (pretrained ResNet-18 U-Net generator + 70x70 PatchGAN discriminator, adversarial + L1 loss)"
+seed: 42
+
+data:
+  processed_dir: data/processed_256
+  splits_dir: data/splits
+  image_size: 256
+  num_workers: 4
+
+model:
+  name: pix2pix
+  pretrained: true
+  disc_base_channels: 64
+  disc_layers: 3
+
+training:
+  epochs: 30
+  batch_size: 16
+  optimizer: adam
+  lr: 2.0e-4
+  adam_beta1: 0.5          # standard for GANs (Isola et al., 2017); keeps the two networks stable
+  weight_decay: 0.0
+  loss: l1                 # validation loss: L1 between generated and true ab
+  l1_weight: 100           # lambda in G loss = adversarial + lambda * L1 (Scenario 5: 10, 50, 100)
+  select_checkpoint: last  # a GAN's lowest-L1 epoch is usually its dullest, so test the final epoch
+  use_amp: true
+  num_visual_samples: 8
