@@ -116,7 +116,9 @@ def _one_training_step(model: torch.nn.Module, L: torch.Tensor, ab: torch.Tensor
     return float(loss.item())
 
 
-def measure_models(models: Optional[List[str]] = None, batch_size: int = 16) -> Tuple[Dict[str, float], Optional[float]]:
+def measure_models(
+    models: Optional[List[str]] = None, batch_size: Optional[int] = None
+) -> Tuple[Dict[str, float], Optional[float]]:
     """
     One training step of every model on one real batch: checks that it fits in GPU memory and measures
     the step time. Returns ({model: seconds per training step}, seconds per Palette denoiser call).
@@ -126,53 +128,63 @@ def measure_models(models: Optional[List[str]] = None, batch_size: int = 16) -> 
     dataset = ColorizationDataset(
         Path(cfg["data"]["splits_dir"]) / "train.csv", Path(cfg["data"]["processed_dir"]), 256, augment=True
     )
-    L = torch.stack([dataset[i][0] for i in range(batch_size)]).to(device)
-    ab = torch.stack([dataset[i][1] for i in range(batch_size)]).to(device)
+    keys = models or list(ex.MODELS)
+    model_cfgs = {key: ex.load_yaml(ex.MODELS[key]) for key in keys}
+    max_bs = max(batch_size or int(c["training"]["batch_size"]) for c in model_cfgs.values())
+    L_all = torch.stack([dataset[i][0] for i in range(max_bs)]).to(device)
+    ab_all = torch.stack([dataset[i][1] for i in range(max_bs)]).to(device)
 
     step_seconds, sample_seconds = {}, None
-    for key in models or list(ex.MODELS):
-        model_cfg = ex.load_yaml(ex.MODELS[key])
-        model = build_model(model_cfg["model"]).to(device)
-        lr = float(model_cfg["training"]["lr"])
-        _one_training_step(model, L, ab, lr)  # warm-up (cuDNN picks its algorithms)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-            torch.cuda.reset_peak_memory_stats()
-        start = time.perf_counter()
-        loss = _one_training_step(model, L, ab, lr)
-        if device.type == "cuda":
-            torch.cuda.synchronize()
-        step_seconds[key] = time.perf_counter() - start
+    for key in keys:
+        model_cfg = model_cfgs[key]
+        bs = batch_size or int(model_cfg["training"]["batch_size"])
+        L, ab = L_all[:bs], ab_all[:bs]
+        model = None
+        try:
+            model = build_model(model_cfg["model"]).to(device)
+            lr = float(model_cfg["training"]["lr"])
+            _one_training_step(model, L, ab, lr)  # warm-up (cuDNN picks its algorithms)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+            start = time.perf_counter()
+            loss = _one_training_step(model, L, ab, lr)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+            step_seconds[key] = time.perf_counter() - start
 
-        if getattr(model, "is_diffusion", False):  # one denoiser call = the unit of DDIM sampling cost
-            with torch.no_grad(), torch.amp.autocast("cuda", enabled=device.type == "cuda"):
-                start = time.perf_counter()
-                model.predict_noise(L, ab, torch.zeros(batch_size, dtype=torch.long, device=device))
-                if device.type == "cuda":
-                    torch.cuda.synchronize()
-                sample_seconds = time.perf_counter() - start
+            if getattr(model, "is_diffusion", False):  # one denoiser call = the unit of DDIM sampling cost
+                with torch.no_grad(), torch.amp.autocast("cuda", enabled=device.type == "cuda"):
+                    start = time.perf_counter()
+                    model.predict_noise(L, ab, torch.zeros(bs, dtype=torch.long, device=device))
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    sample_seconds = time.perf_counter() - start
 
-        memory = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else float("nan")
-        print(f"{ex.MODEL_LABELS[key]:22s} | {count_parameters(model)[0]:>11,} params | loss {loss:.4f} | "
-              f"step {step_seconds[key]:.3f}s | peak GPU memory {memory:.1f} GB")
-        del model
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
+            memory = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else float("nan")
+            print(f"{ex.MODEL_LABELS[key]:22s} | bs={bs:<2d} | {count_parameters(model)[0]:>11,} params | "
+                  f"loss {loss:.4f} | step {step_seconds[key]:.3f}s | peak GPU memory {memory:.1f} GB")
+        finally:
+            del model
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
     return step_seconds, sample_seconds
 
 
 def run_hours(run: ex.Run, step_seconds: Dict[str, float], sample_seconds: Optional[float]) -> float:
     """
     Rough GPU hours of one run: training steps (9,600 images per epoch, +15% for validation), plus for
-    Palette the DDIM sampling of 512 images on every metric epoch and of the 1,200 test images.
+    Palette the DDIM sampling of validation/train subsets on metric epochs and of the 1,200 test images.
     """
+    bs = int(run.config["training"]["batch_size"])
     hours = 0.0
     if not run.eval_only:
-        hours += run.epochs * (9600 / 16) * step_seconds[run.model] * 1.15 / 3600
+        hours += run.epochs * (9600 / bs) * step_seconds[run.model] * 1.15 / 3600
     if run.model == "palette" and sample_seconds:
         steps = int(run.value) if run.eval_only else int(run.config["model"].get("sampling_steps", 50))
         metric_epochs = 0 if run.eval_only else len({1, run.epochs} | set(range(5, run.epochs + 1, 5)))
-        hours += math.ceil((metric_epochs * 512 + 1200) / 16) * steps * sample_seconds / 3600
+        val_samples = int(run.config["data"].get("val_metric_samples", 256))
+        hours += math.ceil((metric_epochs * (val_samples * 2) + 1200) / bs) * steps * sample_seconds / 3600
     return hours
 
 

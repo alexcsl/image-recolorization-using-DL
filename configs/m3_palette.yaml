@@ -7,7 +7,7 @@ data:
   splits_dir: data/splits
   image_size: 256
   num_workers: 4
-  val_metric_samples: 256
+  val_metric_samples: 128
 
 model:
   name: palette
@@ -26,7 +26,8 @@ model:
 
 training:
   epochs: 30
-  batch_size: 16
+  batch_size: 8
+  grad_accum_steps: 2
   optimizer: adam
   lr: 2.0e-4
   weight_decay: 0.0

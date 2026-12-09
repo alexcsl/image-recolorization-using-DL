@@ -142,18 +142,23 @@ def build_dataloaders(cfg: Dict[str, Any], device: torch.device) -> DataLoaders:
     subset_indices = subset_rng.choice(
         len(train_eval_ds), min(TRAIN_METRIC_SUBSET, len(train_eval_ds)), replace=False
     )
+    eval_loader_kwargs = dict(
+        batch_size=batch_size,
+        num_workers=num_workers,
+        pin_memory=pin_memory,
+        persistent_workers=num_workers > 0,
+    )
     train_sample_loader = DataLoader(
         Subset(train_eval_ds, subset_indices.tolist()),
-        batch_size=batch_size,
-        pin_memory=pin_memory,
         generator=torch.Generator().manual_seed(seed),
+        **eval_loader_kwargs,
     )
 
     return DataLoaders(
         train=train_loader,
-        val=DataLoader(dataset("val"), batch_size=batch_size, shuffle=False, pin_memory=pin_memory),
+        val=DataLoader(dataset("val"), shuffle=False, **eval_loader_kwargs),
         train_sample=train_sample_loader,
-        test=DataLoader(dataset("test"), batch_size=batch_size, shuffle=False, pin_memory=pin_memory),
+        test=DataLoader(dataset("test"), shuffle=False, **eval_loader_kwargs),
     )
 
 
@@ -220,10 +225,14 @@ def update_ema(ema_model: nn.Module, model: nn.Module, decay: float, step: int) 
     instead of staying close to the random initial weights.
     """
     decay = min(decay, (1.0 + step) / (10.0 + step))
-    for ema_p, p in zip(ema_model.parameters(), model.parameters()):
-        ema_p.lerp_(p.detach(), 1.0 - decay)
-    for ema_b, b in zip(ema_model.buffers(), model.buffers()):
-        ema_b.copy_(b)
+    ema_params = list(ema_model.parameters())
+    model_params = [p.detach() for p in model.parameters()]
+    if ema_params:
+        torch._foreach_lerp_(ema_params, model_params, 1.0 - decay)
+    ema_buffers = list(ema_model.buffers())
+    model_buffers = list(model.buffers())
+    if ema_buffers:
+        torch._foreach_copy_(ema_buffers, model_buffers)
 
 
 @dataclass
@@ -330,23 +339,29 @@ def optimizer_step(loss: torch.Tensor, optimizer: torch.optim.Optimizer, scaler:
     scaler.update()
 
 
-def regression_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, float]:
+def regression_step(
+    exp: Experiment, L: torch.Tensor, ab: torch.Tensor, accum_steps: int = 1
+) -> Dict[str, torch.Tensor]:
     """Baseline and U-Net: predict ab and minimize the L1/MSE loss to the true ab."""
     with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
         loss = exp.criterion(exp.model(L), ab)
-    optimizer_step(loss, exp.optimizer, exp.scaler)
-    return {"loss": float(loss.item())}
+    exp.scaler.scale(loss / accum_steps).backward()
+    return {"loss": loss.detach()}
 
 
-def diffusion_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, float]:
+def diffusion_step(
+    exp: Experiment, L: torch.Tensor, ab: torch.Tensor, accum_steps: int = 1
+) -> Dict[str, torch.Tensor]:
     """Palette: predict the noise added at a random timestep (see PaletteColorizer.diffusion_loss)."""
     with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
         loss = exp.model.diffusion_loss(L, ab)
-    optimizer_step(loss, exp.optimizer, exp.scaler)
-    return {"loss": float(loss.item())}
+    exp.scaler.scale(loss / accum_steps).backward()
+    return {"loss": loss.detach()}
 
 
-def gan_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, float]:
+def gan_step(
+    exp: Experiment, L: torch.Tensor, ab: torch.Tensor, accum_steps: int = 1
+) -> Dict[str, torch.Tensor]:
     """
     Pix2Pix: first update the discriminator, then the generator.
 
@@ -368,7 +383,7 @@ def gan_step(exp: Experiment, L: torch.Tensor, ab: torch.Tensor) -> Dict[str, fl
     optimizer_step(g_loss, exp.optimizer, exp.scaler)
     model.discriminator.requires_grad_(True)
 
-    return {"loss": float(parts["l1"].item()), "g_adv_loss": float(parts["adv"].item()), "d_loss": float(d_loss.item())}
+    return {"loss": parts["l1"].detach(), "g_adv_loss": parts["adv"].detach(), "d_loss": d_loss.detach()}
 
 
 def train_one_epoch(exp: Experiment, global_step: int) -> Tuple[Dict[str, float], int]:
@@ -377,31 +392,44 @@ def train_one_epoch(exp: Experiment, global_step: int) -> Tuple[Dict[str, float]
 
     Returns ({"loss": mean training loss, plus GAN-only extras}, updated global step).
     """
-    if is_gan(exp.model):
+    gan = is_gan(exp.model)
+    if gan:
         step = gan_step
     elif is_diffusion(exp.model):
         step = diffusion_step
     else:
         step = regression_step
+    accum_steps = 1 if gan else max(1, int(exp.cfg["training"].get("grad_accum_steps", 1)))
     ema_decay = float(exp.cfg["training"].get("ema_decay", 0.0))
     exp.model.train()
-    sums: Dict[str, float] = {}
-    n_images = 0
+    if not gan:
+        exp.optimizer.zero_grad(set_to_none=True)
 
-    for L, ab, _ in exp.loaders.train:
+    sums: Dict[str, torch.Tensor] = {}
+    n_images = 0
+    num_batches = len(exp.loaders.train)
+
+    for batch_idx, (L, ab, _) in enumerate(exp.loaders.train, start=1):
         L = L.to(exp.device, non_blocking=True)
         ab = ab.to(exp.device, non_blocking=True)
 
-        losses = step(exp, L, ab)
-        if exp.ema_model is not None:
-            update_ema(exp.ema_model, exp.model, ema_decay, global_step)
-        global_step += 1
+        losses = step(exp, L, ab, accum_steps)
+        should_step = gan or (batch_idx % accum_steps == 0) or (batch_idx == num_batches)
+        if should_step:
+            if not gan:
+                exp.scaler.step(exp.optimizer)
+                exp.scaler.update()
+                exp.optimizer.zero_grad(set_to_none=True)
+            if exp.ema_model is not None:
+                update_ema(exp.ema_model, exp.model, ema_decay, global_step)
+            global_step += 1
 
+        batch_n = L.size(0)
         for key, value in losses.items():
-            sums[key] = sums.get(key, 0.0) + value * L.size(0)
-        n_images += L.size(0)
+            sums[key] = sums[key] + value * batch_n if key in sums else value * batch_n
+        n_images += batch_n
 
-    return {key: total / max(n_images, 1) for key, total in sums.items()}, global_step
+    return {key: float((total / max(n_images, 1)).item()) for key, total in sums.items()}, global_step
 
 
 @torch.no_grad()
@@ -710,7 +738,7 @@ def build_summary_row(
         "loss_fn": train_cfg["loss"],
         "optimizer": train_cfg["optimizer"],
         "lr": float(train_cfg["lr"]),
-        "batch_size": int(train_cfg["batch_size"]),
+        "batch_size": int(train_cfg["batch_size"]) * int(train_cfg.get("grad_accum_steps", 1)),
         "epochs": epochs,
         "l1_weight": float(train_cfg.get("l1_weight", 100.0)) if is_gan(exp.model) else np.nan,
         "sampling_steps": int(exp.cfg["model"]["sampling_steps"]) if is_diffusion(exp.model) else np.nan,
