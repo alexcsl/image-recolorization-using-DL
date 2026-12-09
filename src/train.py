@@ -576,9 +576,9 @@ def load_last_checkpoint(exp: Experiment) -> TrainingState:
         exp.disc_optimizer.load_state_dict(saved["disc_optimizer_state_dict"])
         exp.disc_scaler.load_state_dict(saved["disc_scaler_state_dict"])
 
-    torch.set_rng_state(saved["torch_rng_state"])
+    torch.set_rng_state(saved["torch_rng_state"].cpu())
     if exp.device.type == "cuda" and saved.get("cuda_rng_state") is not None:
-        torch.cuda.set_rng_state_all(saved["cuda_rng_state"])
+        torch.cuda.set_rng_state_all([s.cpu() for s in saved["cuda_rng_state"]])
     np.random.set_state(saved["numpy_rng_state"])
     random.setstate(saved["python_rng_state"])
 
