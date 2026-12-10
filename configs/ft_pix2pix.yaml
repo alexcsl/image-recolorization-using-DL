@@ -1,0 +1,34 @@
+experiment_name: ft_pix2pix
+description: "Fine-tune M2 (Pix2Pix) from epoch-30 checkpoint with L1 + LPIPS perceptual loss, generator EMA, and cosine LR decay"
+scenario: fine_tune
+seed: 42
+
+data:
+  processed_dir: data/processed_256
+  splits_dir: data/splits
+  image_size: 256
+  num_workers: 4
+
+model:
+  name: pix2pix
+  pretrained: true
+  disc_base_channels: 64
+  disc_layers: 3
+
+training:
+  init_checkpoint: checkpoints/m2_pix2pix_best.pt
+  epochs: 15
+  batch_size: 16
+  optimizer: adam
+  lr: 5.0e-5
+  adam_beta1: 0.5
+  lr_scheduler: cosine
+  min_lr: 1.0e-6
+  weight_decay: 0.0
+  loss: l1
+  l1_weight: 100
+  lpips_weight: 5.0
+  ema_decay: 0.995
+  select_checkpoint: last
+  use_amp: true
+  num_visual_samples: 8

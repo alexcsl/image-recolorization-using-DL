@@ -44,7 +44,7 @@ from src.dataset import ColorizationDataset
 from src.experiments import scenario_run_name
 from src.metrics import ColorizationEvaluator
 from src.models import build_model
-from src.utils import count_parameters, lab_normalized_to_rgb, seed_everything
+from src.utils import count_parameters, lab_normalized_to_rgb, lab_normalized_to_rgb_torch, seed_everything
 
 CHECKPOINT_DIR = Path("checkpoints")
 HISTORY_DIR = Path("results/history")
@@ -252,8 +252,10 @@ class Experiment:
     evaluator: ColorizationEvaluator
     use_amp: bool
     seed: int
+    scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None
     disc_optimizer: Optional[torch.optim.Optimizer] = None  # GAN only
     disc_scaler: Optional[torch.amp.GradScaler] = None      # GAN only
+    disc_scheduler: Optional[torch.optim.lr_scheduler.LRScheduler] = None  # GAN only
 
     @property
     def eval_model(self) -> nn.Module:
@@ -273,11 +275,34 @@ class Experiment:
         return int(self.cfg["model"].get("freeze_encoder_epochs", 0))
 
 
+def build_scheduler(
+    optimizer: torch.optim.Optimizer, train_cfg: Dict[str, Any]
+) -> Optional[torch.optim.lr_scheduler.LRScheduler]:
+    name = str(train_cfg.get("lr_scheduler", "none")).lower()
+    if name in ("none", ""):
+        return None
+    if name == "cosine":
+        epochs = max(1, int(train_cfg["epochs"]))
+        min_lr = float(train_cfg.get("min_lr", 1e-6))
+        return torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=min_lr)
+    raise ValueError(f"Unsupported lr_scheduler: {name}")
+
+
 def build_experiment(cfg: Dict[str, Any], name: str, device: torch.device) -> Experiment:
     # Keep this order: model and LPIPS initialization consume the global random state.
     loaders = build_dataloaders(cfg, device)
 
     model = build_model(cfg["model"]).to(device)
+    train_cfg = cfg["training"]
+    init_ckpt = train_cfg.get("init_checkpoint")
+    if init_ckpt:
+        ckpt_path = Path(init_ckpt)
+        if not ckpt_path.exists():
+            raise FileNotFoundError(f"init_checkpoint not found: {ckpt_path}")
+        saved = torch.load(ckpt_path, map_location=device, weights_only=False)
+        model.load_state_dict(saved["model_state_dict"])
+        print(f"[INIT] Loaded weights from {ckpt_path} (epoch {saved.get('epoch', '?')})")
+
     total, trainable = count_parameters(model)
     print(f"[MODEL] Total params: {total:,} | Trainable: {trainable:,}")
     if is_diffusion(model):
@@ -288,7 +313,6 @@ def build_experiment(cfg: Dict[str, Any], name: str, device: torch.device) -> Ex
             f"discriminator {count_parameters(model.discriminator)[0]:,} params"
         )
 
-    train_cfg = cfg["training"]
     criterion = build_criterion(train_cfg["loss"])
     use_amp = bool(train_cfg.get("use_amp", True)) and device.type == "cuda"
     if is_gan(model):
@@ -296,15 +320,19 @@ def build_experiment(cfg: Dict[str, Any], name: str, device: torch.device) -> Ex
         optimizer = build_optimizer(model.generator, train_cfg)
         disc_optimizer = build_optimizer(model.discriminator, train_cfg)
         disc_scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+        disc_scheduler = build_scheduler(disc_optimizer, train_cfg)
     else:
         optimizer = build_optimizer(model, train_cfg)
-        disc_optimizer, disc_scaler = None, None
+        disc_optimizer, disc_scaler, disc_scheduler = None, None, None
+    scheduler = build_scheduler(optimizer, train_cfg)
     evaluator = ColorizationEvaluator(device)
     ema_model = create_ema_model(model) if float(train_cfg.get("ema_decay", 0.0)) > 0 else None
 
     return Experiment(
         disc_optimizer=disc_optimizer,
         disc_scaler=disc_scaler,
+        disc_scheduler=disc_scheduler,
+        scheduler=scheduler,
         cfg=cfg,
         name=name,
         checkpoint_name=cfg["experiment_name"],
@@ -339,14 +367,25 @@ def optimizer_step(loss: torch.Tensor, optimizer: torch.optim.Optimizer, scaler:
     scaler.update()
 
 
+def perceptual_lpips_loss(exp: Experiment, L: torch.Tensor, pred_ab: torch.Tensor, ab: torch.Tensor) -> torch.Tensor:
+    pred_rgb = lab_normalized_to_rgb_torch(L, pred_ab)
+    gt_rgb = lab_normalized_to_rgb_torch(L, ab)
+    return exp.evaluator.lpips_fn(pred_rgb * 2.0 - 1.0, gt_rgb * 2.0 - 1.0).mean()
+
+
 def regression_step(
     exp: Experiment, L: torch.Tensor, ab: torch.Tensor, accum_steps: int = 1
 ) -> Dict[str, torch.Tensor]:
-    """Baseline and U-Net: predict ab and minimize the L1/MSE loss to the true ab."""
+    """Baseline and U-Net: predict ab and minimize pixel loss plus optional LPIPS perceptual loss."""
+    lpips_weight = float(exp.cfg["training"].get("lpips_weight", 0.0))
     with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
-        loss = exp.criterion(exp.model(L), ab)
+        pred_ab = exp.model(L)
+        pixel_loss = exp.criterion(pred_ab, ab)
+        loss = pixel_loss
+        if lpips_weight > 0.0:
+            loss = loss + lpips_weight * perceptual_lpips_loss(exp, L, pred_ab, ab)
     exp.scaler.scale(loss / accum_steps).backward()
-    return {"loss": loss.detach()}
+    return {"loss": pixel_loss.detach()}
 
 
 def diffusion_step(
@@ -377,9 +416,12 @@ def gan_step(
     optimizer_step(d_loss, exp.disc_optimizer, exp.disc_scaler)
 
     # 2. Generator: fool the (frozen) discriminator and stay close to the true colors.
+    lpips_weight = float(exp.cfg["training"].get("lpips_weight", 0.0))
     model.discriminator.requires_grad_(False)
     with torch.amp.autocast(device_type=exp.device.type, enabled=exp.use_amp):
         g_loss, parts = model.generator_loss(L, ab, ab_fake, l1_weight)
+        if lpips_weight > 0.0:
+            g_loss = g_loss + lpips_weight * perceptual_lpips_loss(exp, L, ab_fake, ab)
     optimizer_step(g_loss, exp.optimizer, exp.scaler)
     model.discriminator.requires_grad_(True)
 
@@ -543,8 +585,10 @@ def save_last_checkpoint(exp: Experiment, state: TrainingState) -> None:
         "ema_state_dict": exp.ema_model.state_dict() if exp.ema_model is not None else None,
         "optimizer_state_dict": exp.optimizer.state_dict(),
         "scaler_state_dict": exp.scaler.state_dict(),
+        "scheduler_state_dict": exp.scheduler.state_dict() if exp.scheduler is not None else None,
         "disc_optimizer_state_dict": exp.disc_optimizer.state_dict() if exp.disc_optimizer is not None else None,
         "disc_scaler_state_dict": exp.disc_scaler.state_dict() if exp.disc_scaler is not None else None,
+        "disc_scheduler_state_dict": exp.disc_scheduler.state_dict() if exp.disc_scheduler is not None else None,
         "global_step": state.global_step,
         "best_val_loss": state.best_val_loss,
         "best_epoch": state.best_epoch,
@@ -572,9 +616,13 @@ def load_last_checkpoint(exp: Experiment) -> TrainingState:
         set_encoder_frozen(exp, frozen=next_epoch <= exp.freeze_epochs)
     exp.optimizer.load_state_dict(saved["optimizer_state_dict"])
     exp.scaler.load_state_dict(saved["scaler_state_dict"])
+    if exp.scheduler is not None and saved.get("scheduler_state_dict") is not None:
+        exp.scheduler.load_state_dict(saved["scheduler_state_dict"])
     if exp.disc_optimizer is not None:
         exp.disc_optimizer.load_state_dict(saved["disc_optimizer_state_dict"])
         exp.disc_scaler.load_state_dict(saved["disc_scaler_state_dict"])
+        if exp.disc_scheduler is not None and saved.get("disc_scheduler_state_dict") is not None:
+            exp.disc_scheduler.load_state_dict(saved["disc_scheduler_state_dict"])
 
     torch.set_rng_state(saved["torch_rng_state"].cpu())
     if exp.device.type == "cuda" and saved.get("cuda_rng_state") is not None:
@@ -646,6 +694,10 @@ def train(exp: Experiment, state: TrainingState) -> None:
             set_encoder_frozen(exp, frozen=False)
 
         train_losses, state.global_step = train_one_epoch(exp, state.global_step)
+        if exp.scheduler is not None:
+            exp.scheduler.step()
+        if exp.disc_scheduler is not None:
+            exp.disc_scheduler.step()
 
         with_metrics = should_compute_metrics(epoch, total_epochs)
         val = evaluate(exp, exp.loaders.val, with_metrics, metric_limit)

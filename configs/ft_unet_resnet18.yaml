@@ -1,0 +1,30 @@
+experiment_name: ft_unet_resnet18
+description: "Fine-tune M1 (U-Net ResNet-18) from epoch-19 best checkpoint with L1 + LPIPS perceptual loss and cosine LR decay"
+scenario: fine_tune
+seed: 42
+
+data:
+  processed_dir: data/processed_256
+  splits_dir: data/splits
+  image_size: 256
+  num_workers: 4
+
+model:
+  name: unet_resnet18
+  pretrained: true
+  freeze_encoder_epochs: 0
+
+training:
+  init_checkpoint: checkpoints/e2_unet_resnet18_best.pt
+  epochs: 15
+  batch_size: 16
+  optimizer: adam
+  lr: 5.0e-5
+  lr_scheduler: cosine
+  min_lr: 1.0e-6
+  weight_decay: 0.0
+  loss: l1
+  lpips_weight: 0.1
+  select_checkpoint: best
+  use_amp: true
+  num_visual_samples: 8
