@@ -21,6 +21,9 @@ tqdm>=4.66.0
 PyYAML>=6.0.1
 requests>=2.31.0
 
+# Demo UI
+streamlit>=1.35.0
+
 # Notebooks
 jupyter>=1.0.0
 ipykernel>=6.29.0
