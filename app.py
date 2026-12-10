@@ -25,6 +25,8 @@ from src.utils import rgb_to_lab_normalized
 
 CHECKPOINT_DIR = Path("checkpoints")
 RESULTS_DIR = Path("results")
+HF_MODEL_REPO = "alexcsl10/image-recolorization-dl"
+HF_AVAILABLE_CKPTS = {"ft_pix2pix_best.pt", "ft_unet_resnet18_best.pt", "baseline_cnn_ae_best.pt"}
 
 MODEL_CATALOG: Dict[str, Dict[str, str]] = {
     "Pix2Pix Fine-Tuned (Best Realism - FID 31.55)": {
@@ -72,6 +74,9 @@ def get_device() -> torch.device:
 def load_cached_model(config_path: str) -> Tuple[torch.nn.Module, Dict]:
     cfg = load_cfg(config_path)
     ckpt_path = checkpoint_path_for(cfg)
+    if not ckpt_path.exists() and ckpt_path.name in HF_AVAILABLE_CKPTS:
+        from huggingface_hub import hf_hub_download
+        ckpt_path = Path(hf_hub_download(repo_id=HF_MODEL_REPO, filename=f"checkpoints/{ckpt_path.name}"))
     if not ckpt_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {ckpt_path}")
     device = get_device()
@@ -150,10 +155,11 @@ def main() -> None:
     missing_models = []
     for label, meta in MODEL_CATALOG.items():
         cfg = load_cfg(meta["config"])
-        if checkpoint_path_for(cfg).exists():
+        ckpt = checkpoint_path_for(cfg)
+        if ckpt.exists() or ckpt.name in HF_AVAILABLE_CKPTS:
             available_models.append(label)
         else:
-            missing_models.append((label, str(checkpoint_path_for(cfg))))
+            missing_models.append((label, str(ckpt)))
 
     with st.sidebar:
         st.header("Settings")

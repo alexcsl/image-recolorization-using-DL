@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Deep Learning Image Colorization</title>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #131a27;
+      --surface-2: #1b2436;
+      --border: #27344d;
+      --text: #eef2f8;
+      --muted: #93a3bd;
+      --accent: #4f8cff;
+      --accent-hover: #3b76e8;
+      --ok: #2ecc71;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap {
+      max-width: 1180px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+      padding-bottom: 20px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 24px;
+    }
+    h1 { margin: 0 0 4px; font-size: 1.75rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.94rem; margin: 0; }
+    .links { display: flex; gap: 10px; flex-wrap: wrap; }
+    .links a {
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.85rem;
+      padding: 7px 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+    .links a:hover { border-color: var(--accent); }
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      margin-bottom: 22px;
+    }
+    .controls {
+      display: grid;
+      grid-template-columns: 1.3fr 1fr auto;
+      gap: 14px;
+      align-items: end;
+    }
+    @media (max-width: 820px) {
+      .controls { grid-template-columns: 1fr; }
+    }
+    label {
+      display: block;
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-bottom: 6px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    input[type="file"], select {
+      width: 100%;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font-size: 0.92rem;
+    }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    button {
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: none;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      background: var(--accent);
+      color: #fff;
+      transition: background 0.15s;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.secondary {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    button.secondary:hover:not(:disabled) { border-color: var(--accent); }
+    .status {
+      margin-top: 14px;
+      font-size: 0.9rem;
+      color: var(--muted);
+      min-height: 22px;
+    }
+    .status.ok { color: var(--ok); }
+    .status.err { color: #ff6b6b; }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 16px;
+      margin-top: 18px;
+    }
+    .card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+    .card-meta { font-size: 0.8rem; color: var(--muted); }
+    canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 6px;
+      background: #000;
+      display: block;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.88rem;
+      margin-top: 10px;
+    }
+    th, td {
+      padding: 9px 10px;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    th { color: var(--muted); font-weight: 600; }
+    tr.highlight td { background: rgba(79, 140, 255, 0.08); font-weight: 600; }
+    .ref-img {
+      width: 100%;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      margin-top: 12px;
+    }
+    h2 { margin: 0 0 8px; font-size: 1.2rem; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Deep Learning Image Colorization</h1>
+        <p class="sub">CIELAB colorization running live in your browser via ONNX Runtime Web (COMP6826001 Final Project)</p>
+      </div>
+      <div class="links">
+        <a href="https://huggingface.co/alexcsl10/image-recolorization-dl" target="_blank">Model Weights (HF Hub)</a>
+        <a href="https://github.com/alexcsl/image-recolorization-using-DL" target="_blank">GitHub Repo</a>
+      </div>
+    </header>
+
+    <section class="panel">
+      <div class="controls">
+        <div>
+          <label for="fileInput">Upload Grayscale or Color Photo</label>
+          <input id="fileInput" type="file" accept="image/*" />
+        </div>
+        <div>
+          <label for="modelSelect">Model</label>
+          <select id="modelSelect">
+            <option value="ft_pix2pix">Pix2Pix Fine-Tuned (Best Realism, FID 31.55)</option>
+            <option value="ft_unet_resnet18">U-Net ResNet-18 Fine-Tuned (Best Fidelity, PSNR 24.30 dB)</option>
+            <option value="baseline_cnn_ae">Baseline CNN Autoencoder (PSNR 23.57 dB)</option>
+            <option value="compare">Compare Both Fine-Tuned Models (Pix2Pix FT vs U-Net FT)</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <button id="runBtn" disabled>Colorize</button>
+          <button id="sampleBtn" class="secondary">Try Sample</button>
+        </div>
+      </div>
+      <div id="status" class="status">Upload any photo or click "Try Sample". First run downloads the ONNX model (~55 MB) and caches it in your browser.</div>
+      <div id="outputGrid" class="grid"></div>
+    </section>
+
+    <section class="panel">
+      <h2>COCO 1,200-Image Test Set Benchmarks</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Experiment</th>
+            <th>Architecture</th>
+            <th>Train Time</th>
+            <th>PSNR (dB)</th>
+            <th>SSIM</th>
+            <th>LPIPS</th>
+            <th>FID</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>baseline_cnn_ae</td><td>Baseline CNN AE (30 ep)</td><td>10.4 min</td><td>23.57</td><td>0.9258</td><td>0.1839</td><td>51.36</td></tr>
+          <tr><td>e2_unet_resnet18</td><td>U-Net ResNet-18 (30 ep)</td><td>30.6 min</td><td>24.13</td><td>0.9410</td><td>0.1646</td><td>41.29</td></tr>
+          <tr class="highlight"><td>ft_unet_resnet18</td><td>U-Net ResNet-18 Fine-Tuned (+15 ep, L1 + LPIPS)</td><td>+29.0 min</td><td>24.30</td><td>0.9413</td><td>0.1526</td><td>39.97</td></tr>
+          <tr><td>m2_pix2pix</td><td>Pix2Pix PatchGAN (30 ep)</td><td>40.3 min</td><td>22.61</td><td>0.9132</td><td>0.1817</td><td>32.97</td></tr>
+          <tr class="highlight"><td>ft_pix2pix</td><td>Pix2Pix Fine-Tuned (+15 ep, L1 + LPIPS + EMA)</td><td>+39.9 min</td><td>23.21</td><td>0.9182</td><td>0.1672</td><td>31.55</td></tr>
+          <tr><td>m3_palette</td><td>Palette Diffusion (30 ep, 50-step DDIM)</td><td>502.3 min</td><td>12.07</td><td>0.4869</td><td>0.5300</td><td>69.57</td></tr>
+        </tbody>
+      </table>
+      <img class="ref-img" src="comparison_grid_finetune.png" alt="Before vs After Fine-Tuning Comparison Grid" />
+    </section>
+  </div>
+
+  <script>
+    const HF_BASE = "https://huggingface.co/alexcsl10/image-recolorization-dl/resolve/main/onnx";
+    const MODELS = {
+      ft_pix2pix: { label: "Pix2Pix Fine-Tuned", url: `${HF_BASE}/ft_pix2pix.onnx` },
+      ft_unet_resnet18: { label: "U-Net ResNet-18 Fine-Tuned", url: `${HF_BASE}/ft_unet_resnet18.onnx` },
+      baseline_cnn_ae: { label: "Baseline CNN AE", url: `${HF_BASE}/baseline_cnn_ae.onnx` },
+    };
+
+    const sessions = {};
+    let loadedImage = null;
+
+    const fileInput = document.getElementById("fileInput");
+    const modelSelect = document.getElementById("modelSelect");
+    const runBtn = document.getElementById("runBtn");
+    const sampleBtn = document.getElementById("sampleBtn");
+    const statusEl = document.getElementById("status");
+    const outputGrid = document.getElementById("outputGrid");
+
+    function setStatus(msg, cls = "") {
+      statusEl.textContent = msg;
+      statusEl.className = "status" + (cls ? " " + cls : "");
+    }
+
+    // sRGB [0..255] -> CIE Lab L in [0..100]
+    function rgbToL(r8, g8, b8) {
+      let r = r8 / 255, g = g8 / 255, b = b8 / 255;
+      r = r <= 0.04045 ? r / 12.92 : Math.pow((r + 0.055) / 1.055, 2.4);
+      g = g <= 0.04045 ? g / 12.92 : Math.pow((g + 0.055) / 1.055, 2.4);
+      b = b <= 0.04045 ? b / 12.92 : Math.pow((b + 0.055) / 1.055, 2.4);
+      const y = 0.2126729 * r + 0.7151522 * g + 0.0721750 * b;
+      const fy = y > 0.008856 ? Math.cbrt(y) : 7.787 * y + 16 / 116;
+      return Math.max(0, Math.min(100, 116 * fy - 16));
+    }
+
+    // CIE Lab (L in [0..100], a/b in [-127..127]) -> sRGB [0..255]
+    function labToRgb(L, a, b) {
+      const fy = (L + 16) / 116;
+      const fx = fy + a / 500;
+      const fz = fy - b / 200;
+      const d = 6 / 29;
+      const finv = t => (t > d ? t * t * t : 3 * d * d * (t - 4 / 29));
+      const X = 0.95047 * finv(fx);
+      const Y = 1.00000 * finv(fy);
+      const Z = 1.08883 * finv(fz);
+      let rl = 3.2404542 * X - 1.5371385 * Y - 0.4985314 * Z;
+      let gl = -0.9692660 * X + 1.8760108 * Y + 0.0415560 * Z;
+      let bl = 0.0556434 * X - 0.2040259 * Y + 1.0572252 * Z;
+      const gamma = c => {
+        c = Math.max(0, c);
+        const s = c <= 0.0031308 ? 12.92 * c : 1.055 * Math.pow(c, 1 / 2.4) - 0.055;
+        return Math.max(0, Math.min(255, Math.round(s * 255)));
+      };
+      return [gamma(rl), gamma(gl), gamma(bl)];
+    }
+
+    function imageToCanvasData(img, w, h) {
+      const c = document.createElement("canvas");
+      c.width = w; c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, 0, 0, w, h);
+      return ctx.getImageData(0, 0, w, h);
+    }
+
+    function isColor(imgData) {
+      const d = imgData.data;
+      let diff = 0, n = d.length / 4;
+      for (let i = 0; i < d.length; i += 16) {
+        diff += Math.abs(d[i] - d[i + 1]) + Math.abs(d[i + 1] - d[i + 2]);
+      }
+      return (diff / (n / 4)) > 4;
+    }
+
+    function computePsnr(gtData, predData) {
+      let mse = 0;
+      const n = gtData.data.length / 4;
+      for (let i = 0; i < gtData.data.length; i += 4) {
+        for (let c = 0; c < 3; c++) {
+          const diff = (gtData.data[i + c] - predData.data[i + c]) / 255;
+          mse += diff * diff;
+        }
+      }
+      mse /= (n * 3);
+      return mse <= 1e-10 ? 99.0 : 10 * Math.log10(1.0 / mse);
+    }
+
+    async function getSession(key) {
+      if (sessions[key]) return sessions[key];
+      const info = MODELS[key];
+      setStatus(`Downloading ${info.label} ONNX model...`);
+      const sess = await ort.InferenceSession.create(info.url, { executionProviders: ["wasm"] });
+      sessions[key] = sess;
+      return sess;
+    }
+
+    function makeCard(title, metaText, canvas, allowDownload = false) {
+      const card = document.createElement("div");
+      card.className = "card";
+      const head = document.createElement("div");
+      head.className = "card-head";
+      head.innerHTML = `<span>${title}</span>`;
+      const meta = document.createElement("div");
+      meta.className = "card-meta";
+      meta.textContent = metaText;
+      card.appendChild(head);
+      card.appendChild(canvas);
+      card.appendChild(meta);
+      if (allowDownload) {
+        const dl = document.createElement("button");
+        dl.className = "secondary";
+        dl.textContent = "Download PNG";
+        dl.onclick = () => {
+          const a = document.createElement("a");
+          a.download = `colorized_${title.toLowerCase().replace(/[^a-z0-9]+/g, "_")}.png`;
+          a.href = canvas.toDataURL("image/png");
+          a.click();
+        };
+        card.appendChild(dl);
+      }
+      return card;
+    }
+
+    async function runInference() {
+      if (!loadedImage) return;
+      runBtn.disabled = true;
+      outputGrid.innerHTML = "";
+
+      try {
+        // Keep aspect ratio with max side 768px for crisp HD display
+        const maxSide = 768;
+        let outW = loadedImage.naturalWidth || loadedImage.width;
+        let outH = loadedImage.naturalHeight || loadedImage.height;
+        if (Math.max(outW, outH) > maxSide) {
+          const s = maxSide / Math.max(outW, outH);
+          outW = Math.round(outW * s);
+          outH = Math.round(outH * s);
+        }
+
+        const fullData = imageToCanvasData(loadedImage, outW, outH);
+        const hasGt = isColor(fullData);
+        const data256 = imageToCanvasData(loadedImage, 256, 256);
+
+        // Build L tensor (1, 1, 256, 256) in [-1, 1]
+        const L256 = new Float32Array(256 * 256);
+        for (let i = 0; i < 256 * 256; i++) {
+          const L = rgbToL(data256.data[i * 4], data256.data[i * 4 + 1], data256.data[i * 4 + 2]);
+          L256[i] = L / 50.0 - 1.0;
+        }
+        const inputTensor = new ort.Tensor("float32", L256, [1, 1, 256, 256]);
+
+        // Grayscale preview canvas
+        const grayCanvas = document.createElement("canvas");
+        grayCanvas.width = outW; grayCanvas.height = outH;
+        const gCtx = grayCanvas.getContext("2d");
+        const gImg = gCtx.createImageData(outW, outH);
+        const Lfull = new Float32Array(outW * outH);
+        for (let i = 0; i < outW * outH; i++) {
+          const L = rgbToL(fullData.data[i * 4], fullData.data[i * 4 + 1], fullData.data[i * 4 + 2]);
+          Lfull[i] = L;
+          const v = Math.max(0, Math.min(255, Math.round(L * 2.55)));
+          gImg.data[i * 4] = v; gImg.data[i * 4 + 1] = v; gImg.data[i * 4 + 2] = v; gImg.data[i * 4 + 3] = 255;
+        }
+        gCtx.putImageData(gImg, 0, 0);
+        outputGrid.appendChild(makeCard("Grayscale Input (L)", `${outW}x${outH}`, grayCanvas));
+
+        const keys = modelSelect.value === "compare" ? ["ft_pix2pix", "ft_unet_resnet18"] : [modelSelect.value];
+
+        for (const key of keys) {
+          const sess = await getSession(key);
+          setStatus(`Running ${MODELS[key].label}...`);
+          const t0 = performance.now();
+          const out = await sess.run({ L: inputTensor });
+          const ms = performance.now() - t0;
+          const ab = out.ab.data; // (1, 2, 256, 256)
+
+          const outCanvas = document.createElement("canvas");
+          outCanvas.width = outW; outCanvas.height = outH;
+          const oCtx = outCanvas.getContext("2d");
+          const oImg = oCtx.createImageData(outW, outH);
+
+          // Bilinear upsample predicted ab from 256x256 onto full-res L
+          for (let y = 0; y < outH; y++) {
+            const sy = (y + 0.5) * (256 / outH) - 0.5;
+            const y0 = Math.max(0, Math.min(255, Math.floor(sy)));
+            const y1 = Math.min(255, y0 + 1);
+            const wy = Math.max(0, sy - y0);
+            for (let x = 0; x < outW; x++) {
+              const sx = (x + 0.5) * (256 / outW) - 0.5;
+              const x0 = Math.max(0, Math.min(255, Math.floor(sx)));
+              const x1 = Math.min(255, x0 + 1);
+              const wx = Math.max(0, sx - x0);
+
+              const i00 = y0 * 256 + x0, i01 = y0 * 256 + x1;
+              const i10 = y1 * 256 + x0, i11 = y1 * 256 + x1;
+              const aNorm = (1 - wy) * ((1 - wx) * ab[i00] + wx * ab[i01]) + wy * ((1 - wx) * ab[i10] + wx * ab[i11]);
+              const bOff = 256 * 256;
+              const bNorm = (1 - wy) * ((1 - wx) * ab[bOff + i00] + wx * ab[bOff + i01]) + wy * ((1 - wx) * ab[bOff + i10] + wx * ab[bOff + i11]);
+
+              const idx = y * outW + x;
+              const [r, g, b] = labToRgb(Lfull[idx], aNorm * 128, bNorm * 128);
+              oImg.data[idx * 4] = r; oImg.data[idx * 4 + 1] = g; oImg.data[idx * 4 + 2] = b; oImg.data[idx * 4 + 3] = 255;
+            }
+          }
+          oCtx.putImageData(oImg, 0, 0);
+
+          let meta = `Inference: ${(ms / 1000).toFixed(2)}s`;
+          if (hasGt) {
+            meta += ` | PSNR: ${computePsnr(fullData, oImg).toFixed(2)} dB`;
+          }
+          outputGrid.appendChild(makeCard(MODELS[key].label, meta, outCanvas, true));
+        }
+
+        if (hasGt) {
+          const origCanvas = document.createElement("canvas");
+          origCanvas.width = outW; origCanvas.height = outH;
+          origCanvas.getContext("2d").putImageData(fullData, 0, 0);
+          outputGrid.appendChild(makeCard("Original (Ground Truth)", `${outW}x${outH}`, origCanvas));
+        }
+        setStatus("Done.", "ok");
+      } catch (err) {
+        console.error(err);
+        setStatus("Error: " + err.message, "err");
+      } finally {
+        runBtn.disabled = false;
+      }
+    }
+
+    fileInput.addEventListener("change", () => {
+      const f = fileInput.files[0];
+      if (!f) return;
+      const img = new Image();
+      img.onload = () => {
+        loadedImage = img;
+        runBtn.disabled = false;
+        runInference();
+      };
+      img.src = URL.createObjectURL(f);
+    });
+
+    runBtn.addEventListener("click", runInference);
+
+    sampleBtn.addEventListener("click", () => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = () => {
+        loadedImage = img;
+        runBtn.disabled = false;
+        runInference();
+      };
+      img.onerror = () => setStatus("Could not load sample image. Please upload any local photo.", "err");
+      img.src = "sample.jpg";
+    });
+  </script>
+</body>
+</html>

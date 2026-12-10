@@ -24,9 +24,11 @@ data/annotations/
 
 # Model checkpoints (large binary weights)
 checkpoints/
+onnx_models/
 *.pt
 *.pth
 *.ckpt
+*.onnx
 
 # OS / IDE
 .DS_Store
